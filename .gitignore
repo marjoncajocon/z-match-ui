@@ -1,0 +1,10 @@
+# Built engines and drivers - regenerated from git branches on every run, and
+# large. Never commit these: a checked-in binary is exactly how the harness went
+# stale (a prebuilt driver from before an ABI bump).
+build/
+
+# Match results. Keep the ones that matter by copying them out.
+result/
+
+__pycache__/
+*.pyc

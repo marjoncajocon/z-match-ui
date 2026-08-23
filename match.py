@@ -58,10 +58,19 @@ ASYMMETRIC LIMITS
     start - <newDepth> <oldDepth> - and this tool simply used to mirror one value
     into both slots. brazilian's gate_match_depth.c gained two optional trailing
     arguments; omitted, they default to A's, so every older script still runs.
+
+RECORDING A's LOSSES (ms-per-move only)
+    Tick "Record A's losses" and every game A loses gets its full board history
+    written to losed/ as one JSON file, for reviewer.py to step through. Only
+    brazilian and filipino have an ms driver that understands this - the flag
+    is disabled for every other variant and for fixed-depth mode. The drivers
+    gate the cost themselves: wins and draws never print the extra lines, so a
+    large ms block only pays for the games worth looking at.
 """
 
 import os
 import re
+import json
 import math
 import queue
 import shutil
@@ -79,6 +88,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 WORKSPACE = os.path.dirname(HERE)
 BUILD = os.path.join(HERE, "build")
 RESULT = os.path.join(HERE, "result")
+LOSED = os.path.join(HERE, "losed")
 
 # 1398101 entries * 24 B = 32 MB. Deliberately far below the engine's ~512 MB
 # default: the driver loads two DLLs, and shards multiply that again. Identical
@@ -274,16 +284,24 @@ def build_driver(v, src_rel, out_name, log):
 # ── match ───────────────────────────────────────────────────────────────────
 
 def build_argv(v, exe, dll_a, dll_b, pair, games, seed, mode,
-               depth_a, depth_b, ms_a, ms_b, open_plies, safety_ms=30000):
+               depth_a, depth_b, ms_a, ms_b, open_plies, safety_ms=30000,
+               losslog=False):
     """The two argv shapes. Getting this wrong is silent, not an error.
 
     Both shapes carry a limit for each side. Passing the same value twice is the
     symmetric match; that is all this used to do.
+
+    losslog is appended ONLY where a driver understands it: gate_match_depth.c
+    (brazilian, any mode - the C side defaults it to 0 either way) and
+    match_driver_ms.c (filipino's ms driver). match_driver_depth.c, used by the
+    fixed-depth NEWSIDE path, was never touched, so nothing is appended there -
+    an extra positional argument would either be silently misread as something
+    else or trip that driver's own argc check.
     """
     if v.argv == ARGV_ASIDE:
         # gate_match_depth: <dllA> <dllB> <pairs> <seed> <depth>
         #                   [safety_ms] [rand_plies] [pairName] [tbA] [tbB]
-        #                   [depthB] [safety_msB]
+        #                   [depthB] [safety_msB] [losslog]
         # A casual block is the same binary: depth capped out of the way, budget
         # in the safety_ms slot. B's two limits are LAST, after the tablebase
         # slots, because they were appended to an argv that scripts already
@@ -292,11 +310,12 @@ def build_argv(v, exe, dll_a, dll_b, pair, games, seed, mode,
         da, db = (50, 50) if mode == "ms" else (depth_a, depth_b)
         ga, gb = (ms_a, ms_b) if mode == "ms" else (safety_ms, safety_ms)
         return [exe, dll_a, dll_b, str(pairs), str(seed), str(da),
-                str(ga), str(open_plies), pair, "none", "none", str(db), str(gb)]
+                str(ga), str(open_plies), pair, "none", "none", str(db), str(gb),
+                "1" if losslog else "0"]
     # match_driver_depth / _ms: <new> <old> <pair> <newX> <oldX> <games> <seed> [openPlies] ...
     if mode == "ms":
         return [exe, dll_a, dll_b, pair, str(ms_a), str(ms_b), str(games), str(seed),
-                str(open_plies)]
+                str(open_plies), "1" if losslog else "0"]
     return [exe, dll_a, dll_b, pair, str(depth_a), str(depth_b), str(games), str(seed),
             str(open_plies), str(safety_ms)]
 
@@ -336,6 +355,38 @@ def parse_line(v, line, seed):
     else:
         r = "D"
     return (seed, g, side, r, plies)
+
+
+# ── loss recording (ms mode only - see build_argv's losslog note) ───────────
+
+RE_LOSS_BEGIN = re.compile(r"LOSSLOG_BEGIN game=(\d+) side=(\S) plies=(\d+)")
+RE_LOSS_BOARD = re.compile(r"LOSSLOG_BOARD (\d+) (\S+)")
+
+
+def write_loss_file(v, branch_a, branch_b, sha_a, sha_b, net_a, net_b, c,
+                    stamp, seed, game, side, plies, boards, log):
+    """One JSON file per A-loss. JSON, not a custom format, because
+    reviewer.py is new and gains nothing from inventing a parser when
+    json.load does the job - it only needs to render `boards`, a flat list of
+    64-char snapshots, one per ply plus the terminal position. No rules engine
+    needed on the reviewing side.
+    """
+    rec = dict(
+        variant=v.name, branch_a=branch_a, branch_b=branch_b,
+        sha_a=sha_a, sha_b=sha_b, net_a=net_a, net_b=net_b,
+        mode=c["mode"],
+        depth_a=c["depth_a"], depth_b=c["depth_b"],
+        ms_a=c["ms_a"], ms_b=c["ms_b"],
+        open_plies=c["open_plies"],
+        seed=seed, game=game, a_side=side, result="B", plies=plies,
+        boards=boards,
+    )
+    name = (f"{v.name}_{safe_tag(branch_a)}_vs_{safe_tag(branch_b)}_{stamp}"
+            f"_seed{seed}_g{game}.json")
+    path = os.path.join(LOSED, name)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(rec, f, indent=1)
+    log(f"    loss recorded: {name}  ({plies} plies, A played {side})")
 
 
 # ── tally (ported from the repos' tally_pair.ps1 - same maths, same fields) ──
@@ -495,8 +546,21 @@ class Runner(threading.Thread):
         src = v.ms_driver_src if (c["mode"] == "ms" and v.ms_mode == "ms_driver") else v.driver_src
         exe = build_driver(v, src, f"{v.name}_driver.exe", self.log)
 
+        # Computed once, shared by every loss file AND the final table - a loss
+        # written mid-run must carry the SAME identity the summary reports, not
+        # a value re-queried later (irrelevant here since branches do not move
+        # mid-run, but it also means one stamp ties a run's losses to its table).
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        sha_a, sha_b = short_sha(v.root, a), short_sha(v.root, b)
+        net_a, net_b = net_blob(v.root, a), net_blob(v.root, b)
+
+        losslog = bool(c.get("losslog"))
+        if losslog:
+            os.makedirs(LOSED, exist_ok=True)
+
         self.log(f"\n[3/3] playing {c['games']} games")
         games, shortfalls = [], []
+        losses_written = 0
         shards = max(1, c["shards"])
         per = (c["games"] // 2) // shards * 2          # even games per shard
         if per == 0:
@@ -512,16 +576,41 @@ class Runner(threading.Thread):
             seed = c["seed"] + i * stride
             argv = build_argv(v, exe, dll_a, dll_b, c["pair"], per, seed,
                               c["mode"], c["depth_a"], c["depth_b"],
-                              c["ms_a"], c["ms_b"], c["open_plies"])
+                              c["ms_a"], c["ms_b"], c["open_plies"],
+                              losslog=losslog)
             self.log(f"  shard {i}: seed {seed}, {per} games")
             p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                  text=True, bufsize=1, errors="replace")
             self.procs.append(p)
+            # None outside a LOSSLOG block; a list (possibly empty) while
+            # buffering one. The driver only ever emits a block for a real
+            # A-loss, so every block that reaches LOSSLOG_END gets written.
+            loss_ctx = None
             for line in p.stdout:
                 if self.stop.is_set():
                     p.terminate()
                     break
                 line = line.rstrip()
+                if losslog:
+                    m_begin = RE_LOSS_BEGIN.match(line)
+                    if m_begin:
+                        loss_ctx = (int(m_begin.group(1)), m_begin.group(2),
+                                   int(m_begin.group(3)), [])
+                        continue
+                    if loss_ctx is not None:
+                        if line == "LOSSLOG_END":
+                            g, side, plies, boards = loss_ctx
+                            write_loss_file(v, a, b, sha_a, sha_b, net_a, net_b, c,
+                                            stamp, seed, g, side, plies, boards, self.log)
+                            losses_written += 1
+                            loss_ctx = None
+                            continue
+                        m_board = RE_LOSS_BOARD.match(line)
+                        if m_board:
+                            loss_ctx[3].append(m_board.group(2))
+                            continue
+                        # unrecognized line inside a block - fall through
+                        # rather than silently swallowing it
                 rec = parse_line(v, line, seed)
                 if rec:
                     games.append(rec)
@@ -536,11 +625,14 @@ class Runner(threading.Thread):
             if p.returncode != 0 and not self.stop.is_set():
                 self.log(f"    driver exited {p.returncode}")
 
+        if losslog:
+            self.log(f"\n  recorded {losses_written} loss(es) to {LOSED}")
+
         t = tally(games)
         meta = dict(
             variant=v.name, branch_a=a, branch_b=b,
-            sha_a=short_sha(v.root, a), sha_b=short_sha(v.root, b),
-            net_a=net_blob(v.root, a), net_b=net_blob(v.root, b),
+            sha_a=sha_a, sha_b=sha_b,
+            net_a=net_a, net_b=net_b,
             limit_a=limit_text(c, "a"), limit_b=limit_text(c, "b"),
             asym=is_asym(c), timed=(c["mode"] == "ms"),
             open_plies=c["open_plies"], shards=shards,
@@ -549,7 +641,6 @@ class Runner(threading.Thread):
         table = format_table(meta, t, shortfalls)
 
         os.makedirs(RESULT, exist_ok=True)
-        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
         path = os.path.join(RESULT, f"{v.name}_{safe_tag(a)}_vs_{safe_tag(b)}_{stamp}.txt")
         with open(path, "w", encoding="utf-8") as f:
             f.write(table + "\n")
@@ -597,6 +688,7 @@ class App:
                                  values=["fixed depth", "ms per move"])
         self.mode.set("fixed depth")
         self.mode.grid(row=1, column=3, padx=(0, 12))
+        self.mode.bind("<<ComboboxSelected>>", self.on_mode)
 
         # Search limits, one per side. Both sides use the same KIND (whatever
         # Mode says); only the value differs. Untick "same limit both sides" to
@@ -617,6 +709,14 @@ class App:
         self.games, _ = self._spin(row3, "Games", 0, 100, 2, 100000)
         self.shards, _ = self._spin(row3, "Shards", 1, 2, 1, 8)
         self.open_plies, _ = self._spin(row3, "Open plies", 2, 1, 0, 12)
+        # ms-per-move only, and only where the driver understands it
+        # (brazilian / filipino) - see build_argv's losslog note. Defaults ON
+        # so a candidate that turns out to be losing gets caught by habit
+        # rather than by remembering to tick a box.
+        self.losslog = tk.BooleanVar(value=True)
+        self.losslog_chk = ttk.Checkbutton(
+            row3, text="Record A's losses (ms mode)", variable=self.losslog)
+        self.losslog_chk.grid(row=0, column=6, sticky="w", padx=(14, 0))
 
         btns = ttk.Frame(root, padding=10)
         btns.pack(fill="x")
@@ -641,6 +741,7 @@ class App:
 
         self.variant.set("brazilian")
         self.on_variant()
+        self.on_mode()
         self.root.after(100, self.poll)
 
     def _spin(self, parent, label, col, default, lo, hi):
@@ -664,6 +765,18 @@ class App:
         self.w_ms_b.config(state=state)
         self._mirror()
 
+    def on_mode(self, _e=None):
+        """Loss recording only makes sense in ms mode, and only where a driver
+        understands the flag - keep the checkbox greyed out and forced off
+        everywhere else, so a stale tick from a prior variant/mode can never
+        silently do nothing (build_argv also refuses to send it anywhere else,
+        but a disabled+unticked box is the honest UI state to show for it)."""
+        v = VARIANTS.get(self.variant.get())
+        available = self.mode.get() == "ms per move" and v is not None and bool(v.ms_mode)
+        self.losslog_chk.config(state="normal" if available else "disabled")
+        if not available:
+            self.losslog.set(False)
+
     def say(self, s):
         self.log.insert("end", s + "\n")
         self.log.see("end")
@@ -682,6 +795,7 @@ class App:
         self.open_plies.set(str(v.open_plies))
         extra = "" if v.ms_mode else "   ms-per-move is not available for this repo."
         self.note.config(text=f"{v.note}{extra}")
+        self.on_mode()
         self.say(f"\n{v.name}: {len(bs)} branches in {v.repo}")
         for b in bs:
             a = abi_of(v.root, b)
@@ -711,6 +825,10 @@ class App:
                                            "the drivers reject 0 rather than treating it "
                                            "as 'no limit'.")
             return
+        # Belt-and-suspenders, matching on_mode's own condition: even if the
+        # checkbox were somehow ticked while disabled, losslog only ever goes
+        # to True when the mode is actually ms.
+        losslog = mode == "ms" and bool(self.losslog.get())
         cfg = dict(
             variant=v.name, branch_a=self.br_a.get(), branch_b=self.br_b.get(),
             mode=mode, depth_a=depth_a, depth_b=depth_b, ms_a=ms_a, ms_b=ms_b,
@@ -718,6 +836,7 @@ class App:
             open_plies=int(self.open_plies.get()),
             seed=int(time.time()) % 100000,
             pair=f"{v.name[:3].upper()}{datetime.now().strftime('%H%M%S')}",
+            losslog=losslog,
         )
         self.stop.clear()
         self.run_btn.config(state="disabled")
@@ -728,6 +847,8 @@ class App:
         if is_asym(cfg):
             self.say("ASYMMETRIC LIMITS: the Elo below compares two CONFIGURATIONS, "
                      "not two nets, and does not pool with a symmetric block.")
+        if losslog:
+            self.say(f"Recording every A-loss to {LOSED}")
         self.runner = Runner(cfg, self.q, self.stop)
         self.runner.start()
 

@@ -6,5 +6,9 @@ build/
 # Match results. Keep the ones that matter by copying them out.
 result/
 
+# A's recorded losses (ms mode) - one JSON per game, replayed with
+# reviewer.py. Same policy as result/: copy out the ones worth keeping.
+losed/
+
 __pycache__/
 *.pyc
